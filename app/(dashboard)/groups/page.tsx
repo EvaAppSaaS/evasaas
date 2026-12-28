@@ -1,6 +1,7 @@
 'use client'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useToast } from '@/components/ToastProvider'
+import { parseEmailCsv } from '@/lib/csvEmails'
 
 interface Client { id: string; name: string }
 interface InboxOption { id: string; email: string; clientId: string; connectionStatus: string }
@@ -12,48 +13,12 @@ interface Group {
 }
 
 // ── Sender CSV upload ──────────────────────────────────────────────────────────
-const EMAIL_RE = /^[^\s@,;"']+@[^\s@,;"']+\.[^\s@,;"']+$/
-const EMAIL_HEADERS = ['email', 'emails', 'email address', 'e-mail', 'inbox', 'inboxes', 'sender', 'sender email', 'sender emails']
 const MAX_NEW_INBOXES = 200 // same limit as /api/inboxes/bulk
-
-function parseCsvLine(line: string): string[] {
-  const out: string[] = []
-  let cur = ''
-  let quoted = false
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]
-    if (quoted) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++ } else quoted = false
-      } else cur += ch
-    } else if (ch === '"') quoted = true
-    else if (ch === ',' || ch === ';' || ch === '\t') { out.push(cur.trim()); cur = '' }
-    else cur += ch
-  }
-  out.push(cur.trim())
-  return out
-}
 
 /** Reads sender emails from a CSV with an "Email" column (or no header, emails in any column). */
 function parseSenderCsv(text: string): { emails: string[]; error?: string } {
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-  if (lines.length === 0) return { emails: [], error: 'CSV file is empty' }
-  const headers = parseCsvLine(lines[0]).map(h => h.toLowerCase())
-  let col = headers.findIndex(h => EMAIL_HEADERS.includes(h))
-  let rows = lines.slice(1)
-  if (col === -1) {
-    // No recognised header: accept a header-less file whose first row is already an email
-    col = parseCsvLine(lines[0]).findIndex(c => EMAIL_RE.test(c))
-    if (col === -1) return { emails: [], error: 'CSV must have an "Email" column' }
-    rows = lines
-  }
-  const emails = new Set<string>()
-  for (const line of rows) {
-    const value = (parseCsvLine(line)[col] || '').toLowerCase()
-    if (EMAIL_RE.test(value)) emails.add(value)
-  }
-  if (emails.size === 0) return { emails: [], error: 'No valid email rows found in CSV' }
-  return { emails: [...emails] }
+  const { entries, error } = parseEmailCsv(text)
+  return { emails: entries.map(e => e.email), error }
 }
 
 /** Creates inboxes that are not in the system yet, directly inside the group. */
