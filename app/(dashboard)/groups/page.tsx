@@ -1,5 +1,5 @@
 'use client'
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useToast } from '@/components/ToastProvider'
 
 interface Client { id: string; name: string }
@@ -11,12 +11,185 @@ interface Group {
   inboxes?: { id: string; email: string; status: string; connectionStatus: string; isDemo: boolean }[]
 }
 
+// ── Sender CSV upload ──────────────────────────────────────────────────────────
+const EMAIL_RE = /^[^\s@,;"']+@[^\s@,;"']+\.[^\s@,;"']+$/
+const EMAIL_HEADERS = ['email', 'emails', 'email address', 'e-mail', 'inbox', 'inboxes', 'sender', 'sender email', 'sender emails']
+const MAX_NEW_INBOXES = 200 // same limit as /api/inboxes/bulk
+
+function parseCsvLine(line: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let quoted = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (quoted) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++ } else quoted = false
+      } else cur += ch
+    } else if (ch === '"') quoted = true
+    else if (ch === ',' || ch === ';' || ch === '\t') { out.push(cur.trim()); cur = '' }
+    else cur += ch
+  }
+  out.push(cur.trim())
+  return out
+}
+
+/** Reads sender emails from a CSV with an "Email" column (or no header, emails in any column). */
+function parseSenderCsv(text: string): { emails: string[]; error?: string } {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+  if (lines.length === 0) return { emails: [], error: 'CSV file is empty' }
+  const headers = parseCsvLine(lines[0]).map(h => h.toLowerCase())
+  let col = headers.findIndex(h => EMAIL_HEADERS.includes(h))
+  let rows = lines.slice(1)
+  if (col === -1) {
+    // No recognised header: accept a header-less file whose first row is already an email
+    col = parseCsvLine(lines[0]).findIndex(c => EMAIL_RE.test(c))
+    if (col === -1) return { emails: [], error: 'CSV must have an "Email" column' }
+    rows = lines
+  }
+  const emails = new Set<string>()
+  for (const line of rows) {
+    const value = (parseCsvLine(line)[col] || '').toLowerCase()
+    if (EMAIL_RE.test(value)) emails.add(value)
+  }
+  if (emails.size === 0) return { emails: [], error: 'No valid email rows found in CSV' }
+  return { emails: [...emails] }
+}
+
+/** Creates inboxes that are not in the system yet, directly inside the group. */
+async function createInboxesInGroup(emails: string[], clientId: string, groupId: string, provider: string) {
+  if (emails.length === 0) return { created: 0, skipped: 0, errors: [] as string[] }
+  const res = await fetch('/api/inboxes/bulk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      inboxes: emails.map(email => ({ email, clientId, groupId, provider, isDemo: provider === 'demo' })),
+    }),
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || 'Failed to create inboxes')
+  return data as { created: number; skipped: number; errors: string[] }
+}
+
+function SenderCsvUpload({ clientId, inboxes, onMatched, newEmails, setNewEmails, provider, setProvider }: {
+  clientId: string
+  inboxes: InboxOption[]
+  onMatched: (ids: string[]) => void
+  newEmails: string[]
+  setNewEmails: (emails: string[]) => void
+  provider: string
+  setProvider: (p: string) => void
+}) {
+  const { toast } = useToast()
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [error, setError] = useState('')
+  const [fileName, setFileName] = useState('')
+  const [dragging, setDragging] = useState(false)
+  const [summary, setSummary] = useState<{ total: number; matched: number; otherClient: string[]; overLimit: number } | null>(null)
+
+  const openPicker = () => fileInputRef.current?.click()
+
+  const processFile = (file: File | undefined) => {
+    setError('')
+    setSummary(null)
+    setNewEmails([])
+    if (!file) return
+    setFileName(file.name)
+    if (!/\.csv$/i.test(file.name) && file.type !== 'text/csv') { setError('Please choose a .csv file'); return }
+    const reader = new FileReader()
+    reader.onerror = () => setError('Could not read the file')
+    reader.onload = evt => {
+      const { emails, error: parseError } = parseSenderCsv(String(evt.target?.result || ''))
+      if (parseError) { setError(parseError); return }
+      const byEmail = new Map(inboxes.map(i => [i.email.toLowerCase(), i]))
+      const matchedIds: string[] = []
+      const otherClient: string[] = []
+      const missing: string[] = []
+      for (const email of emails) {
+        const ix = byEmail.get(email)
+        if (!ix) missing.push(email)
+        else if (ix.clientId === clientId) matchedIds.push(ix.id)
+        else otherClient.push(email)
+      }
+      onMatched(matchedIds)
+      setNewEmails(missing.slice(0, MAX_NEW_INBOXES))
+      setSummary({ total: emails.length, matched: matchedIds.length, otherClient, overLimit: Math.max(0, missing.length - MAX_NEW_INBOXES) })
+      toast(`Parsed ${emails.length} email${emails.length !== 1 ? 's' : ''} from CSV`, 'success')
+    }
+    reader.readAsText(file)
+  }
+
+  return (
+    <div style={{ border: '1px solid var(--border)', borderRadius: 10, padding: '16px 18px', marginBottom: 16, background: 'var(--bg-secondary)' }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, marginBottom: 12 }}>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-primary)' }}>📄 Upload Inbox CSV</div>
+          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
+            Auto-assign matching inboxes from a CSV file and detect emails not yet in Inboxes
+          </div>
+        </div>
+        <button type="button" className="btn btn-secondary btn-sm" style={{ flexShrink: 0, fontWeight: 600 }} onClick={openPicker}>
+          Choose CSV File
+        </button>
+      </div>
+      <input ref={fileInputRef} type="file" accept=".csv,text/csv" style={{ display: 'none' }}
+        onChange={e => { processFile(e.target.files?.[0]); e.target.value = '' }} />
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={openPicker}
+        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPicker() } }}
+        onDragOver={e => { e.preventDefault(); setDragging(true) }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={e => { e.preventDefault(); setDragging(false); processFile(e.dataTransfer.files?.[0]) }}
+        style={{
+          border: `1px dashed ${dragging ? 'var(--accent)' : 'var(--border)'}`,
+          background: dragging ? 'rgba(99,102,241,0.08)' : 'transparent',
+          borderRadius: 8, padding: '14px 12px', textAlign: 'center', cursor: 'pointer',
+          fontSize: 13, color: 'var(--text-muted)', transition: 'border-color 0.15s, background 0.15s',
+        }}>
+        {fileName
+          ? <>📎 <strong style={{ color: 'var(--text-primary)' }}>{fileName}</strong> · click or drop to replace</>
+          : <>Drop a <strong style={{ color: 'var(--text-primary)' }}>.csv</strong> file here or click to browse · accepts <code>email</code> column or one email per line</>}
+      </div>
+      {error && <p style={{ color: '#ef4444', fontSize: 12, marginTop: 8 }}>⚠ {error}</p>}
+      {summary && (
+        <div style={{ fontSize: 12, marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span>{summary.total} email{summary.total !== 1 ? 's' : ''} in file · <strong>{summary.matched}</strong> existing inbox{summary.matched !== 1 ? 'es' : ''} selected below</span>
+          {summary.otherClient.length > 0 && (
+            <span style={{ color: 'var(--warning)' }}>
+              ⚠ {summary.otherClient.length} belong{summary.otherClient.length === 1 ? 's' : ''} to another client and will be skipped: {summary.otherClient.slice(0, 3).join(', ')}{summary.otherClient.length > 3 ? '…' : ''}
+            </span>
+          )}
+          {newEmails.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span><strong>{newEmails.length}</strong> new inbox{newEmails.length !== 1 ? 'es' : ''} will be created in this group as</span>
+              <select className="form-select" style={{ width: 'auto', padding: '3px 8px', fontSize: 12, marginBottom: 0 }}
+                value={provider} onChange={e => setProvider(e.target.value)}>
+                <option value="gmail">Gmail (connect each after)</option>
+                <option value="demo">Demo (no real emails)</option>
+              </select>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNewEmails([])}>Don&apos;t create</button>
+            </div>
+          )}
+          {summary.overLimit > 0 && (
+            <span style={{ color: 'var(--warning)' }}>⚠ Only the first {MAX_NEW_INBOXES} new emails will be created; {summary.overLimit} ignored.</span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function CreateGroupModal({ clients, inboxes, onClose, onSave }: { clients: Client[]; inboxes: InboxOption[]; onClose: () => void; onSave: () => void }) {
   const { toast } = useToast()
   const [form, setForm] = useState({ name: '', clientId: '' })
   const [saving, setSaving] = useState(false)
   const [selectedInboxIds, setSelectedInboxIds] = useState<string[]>([])
   const [inboxSearch, setInboxSearch] = useState('')
+  const [newEmails, setNewEmails] = useState<string[]>([])
+  const [newProvider, setNewProvider] = useState('gmail')
+  const addMatched = (ids: string[]) => setSelectedInboxIds(prev => [...new Set([...prev, ...ids])])
 
   const clientInboxes = inboxes.filter(i => i.clientId === form.clientId)
   const filteredClientInboxes = inboxSearch
@@ -45,7 +218,22 @@ function CreateGroupModal({ clients, inboxes, onClose, onSave }: { clients: Clie
           })
         ))
       }
-      toast(`Group created${selectedInboxIds.length > 0 ? ` with ${selectedInboxIds.length} inbox${selectedInboxIds.length !== 1 ? 'es' : ''}` : ''}`, 'success')
+      let createdCount = 0
+      if (newEmails.length > 0) {
+        try {
+          const r = await createInboxesInGroup(newEmails, form.clientId, group.id, newProvider)
+          createdCount = r.created
+          if (r.errors.length > 0 || r.skipped > 0) {
+            toast(`${r.created} new inboxes created, ${r.skipped} skipped, ${r.errors.length} failed`, 'error')
+          }
+        } catch (err) {
+          toast(`Group created, but new inboxes failed: ${(err as Error).message}`, 'error')
+          onSave(); onClose()
+          return
+        }
+      }
+      const total = selectedInboxIds.length + createdCount
+      toast(`Group created${total > 0 ? ` with ${total} inbox${total !== 1 ? 'es' : ''}` : ''}${createdCount > 0 ? ` (${createdCount} new)` : ''}`, 'success')
       onSave()
       onClose()
     } catch { toast('Network error', 'error') }
@@ -64,7 +252,7 @@ function CreateGroupModal({ clients, inboxes, onClose, onSave }: { clients: Clie
             <div className="form-group">
               <label className="form-label">Client *</label>
               <select className="form-select" required value={form.clientId}
-                onChange={e => { setForm({ ...form, clientId: e.target.value }); setSelectedInboxIds([]); setInboxSearch('') }}>
+                onChange={e => { setForm({ ...form, clientId: e.target.value }); setSelectedInboxIds([]); setInboxSearch(''); setNewEmails([]) }}>
                 <option value="">Select client...</option>
                 {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
@@ -90,8 +278,10 @@ function CreateGroupModal({ clients, inboxes, onClose, onSave }: { clients: Clie
                     </button>
                   )}
                 </div>
+                <SenderCsvUpload key={form.clientId} clientId={form.clientId} inboxes={inboxes} onMatched={addMatched}
+                  newEmails={newEmails} setNewEmails={setNewEmails} provider={newProvider} setProvider={setNewProvider} />
                 {clientInboxes.length === 0 ? (
-                  <div className="info-box">No inboxes found for this client. Add inboxes first.</div>
+                  <div className="info-box">No inboxes found for this client yet. Upload a CSV above or add inboxes first.</div>
                 ) : (
                   <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
                     <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)', position: 'sticky', top: 0, background: 'var(--bg-card, #fff)', zIndex: 1 }}>
@@ -131,7 +321,7 @@ function CreateGroupModal({ clients, inboxes, onClose, onSave }: { clients: Clie
           </div>
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Creating...' : 'Create Group'}</button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Creating...' : newEmails.length > 0 ? `Create Group + ${newEmails.length} new inbox${newEmails.length !== 1 ? 'es' : ''}` : 'Create Group'}</button>
           </div>
         </form>
       </div>
@@ -148,6 +338,9 @@ function EditGroupModal({ group, inboxes, onClose, onSave }: { group: Group; inb
   const [selectedInboxIds, setSelectedInboxIds] = useState<string[]>(
     inboxes.filter(i => i.clientId === group.clientId && (group.inboxes || []).some(gi => gi.id === i.id)).map(i => i.id)
   )
+  const [newEmails, setNewEmails] = useState<string[]>([])
+  const [newProvider, setNewProvider] = useState('gmail')
+  const addMatched = (ids: string[]) => setSelectedInboxIds(prev => [...new Set([...prev, ...ids])])
 
   const clientInboxes = inboxes.filter(i => i.clientId === group.clientId)
   const filteredClientInboxes = inboxSearch
@@ -176,6 +369,21 @@ function EditGroupModal({ group, inboxes, onClose, onSave }: { group: Group; inb
         ...toRemove.map(id => fetch(`/api/inboxes/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ groupId: null }) })),
         ...toAdd.map(id => fetch(`/api/inboxes/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ groupId: group.id }) })),
       ])
+
+      if (newEmails.length > 0) {
+        try {
+          const r = await createInboxesInGroup(newEmails, group.clientId, group.id, newProvider)
+          if (r.errors.length > 0 || r.skipped > 0) {
+            toast(`${r.created} new inboxes created, ${r.skipped} skipped, ${r.errors.length} failed`, 'error')
+          } else {
+            toast(`Group updated · ${r.created} new inbox${r.created !== 1 ? 'es' : ''} created`, 'success')
+          }
+        } catch (err) {
+          toast(`Group updated, but new inboxes failed: ${(err as Error).message}`, 'error')
+        }
+        onSave(); onClose()
+        return
+      }
 
       toast('Group updated', 'success')
       onSave()
@@ -211,8 +419,10 @@ function EditGroupModal({ group, inboxes, onClose, onSave }: { group: Group; inb
                   </button>
                 )}
               </div>
+              <SenderCsvUpload clientId={group.clientId} inboxes={inboxes} onMatched={addMatched}
+                newEmails={newEmails} setNewEmails={setNewEmails} provider={newProvider} setProvider={setNewProvider} />
               {clientInboxes.length === 0 ? (
-                <div className="info-box">No inboxes found for this client.</div>
+                <div className="info-box">No inboxes found for this client yet. Upload a CSV above to add them.</div>
               ) : (
                 <div style={{ maxHeight: 240, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
                   <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)', position: 'sticky', top: 0, background: 'var(--bg-card, #fff)', zIndex: 1 }}>
@@ -246,7 +456,7 @@ function EditGroupModal({ group, inboxes, onClose, onSave }: { group: Group; inb
           </div>
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Saving...' : 'Save Changes'}</button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Saving...' : newEmails.length > 0 ? `Save + ${newEmails.length} new inbox${newEmails.length !== 1 ? 'es' : ''}` : 'Save Changes'}</button>
           </div>
         </form>
       </div>
